@@ -200,24 +200,20 @@ def calculate_indicators(df):
     for c in ["open", "high", "low", "close"]:
         df[c] = df[c].astype(float)
     
-    # متوسطة البولنجر باند فقط (SMA 20 + Upper/Lower Bands)
     df["bb_mid"] = df["close"].rolling(20).mean()
     std20 = df["close"].rolling(20).std()
     df["bb_upper"] = df["bb_mid"] + (2 * std20)
     df["bb_lower"] = df["bb_mid"] - (2 * std20)
     df["bb_width"] = (df["bb_upper"] - df["bb_lower"]) / df["bb_mid"]
     
-    # ATR 14
     tr1 = df["high"] - df["low"]
     tr2 = (df["high"] - df["close"].shift(1)).abs()
     tr3 = (df["low"] - df["close"].shift(1)).abs()
     df["atr"] = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1).ewm(alpha=1/14, adjust=False).mean()
     
-    # زاوية ميلان متوسطة البولنجر للأعلى (45 درجة معيارية)
     slopes = (df["bb_mid"] - df["bb_mid"].shift(3)) / (3 * df["atr"])
     df["bb_angle"] = slopes.apply(lambda x: math.degrees(math.atan(x)) if pd.notnull(x) else 0.0)
     
-    # Williams Fractals
     df["frac_high"] = float("nan")
     df["frac_low"] = float("nan")
     for i in range(2, len(df) - 2):
