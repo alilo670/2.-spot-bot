@@ -1,6 +1,5 @@
-import os, sys, json, time, signal, requests, threading
+import os, sys, math, json, time, signal, requests, threading
 import pandas as pd
-import numpy as np
 from datetime import datetime, timezone, timedelta
 from concurrent.futures import ThreadPoolExecutor
 
@@ -10,15 +9,17 @@ TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
 CHAT_ID = os.environ.get("CHAT_ID", "")
 UPDATE_PIN = "2026"
 
-TRADES_FILE, SENT_FILE, CONFIG_FILE, BOT_FILE = [
-    os.path.join(BASE_DIR, f) for f in ("trades.json", "sent.json", "config.json", "bot.py")
+TRADES_FILE, SENT_FILE, CONFIG_FILE = [
+    os.path.join(BASE_DIR, f) for f in ("trades.json", "sent.json", "config.json")
 ]
+BOT_FILE = os.path.join(BASE_DIR, "bot.py")
+
 ALGERIA_TZ = timezone(timedelta(hours=1))
 file_lock = threading.Lock()
 
 DEFAULT_CFG = {
-    "tf": "5m", "coins": 30, "tp1": 1.5, "tp2": 3.0, "sl": 1.0,
-    "window": 45, "btc_filter": True, "swing_mode": True,
+    "tf": "1m", "coins": 40, "tp1": 1.0, "tp2": 2.0, "sl": 0.8,
+    "window": 60, "btc_filter": False, "swing_mode": True,
     "last_upd": 0, "stats": {"tp2": 0, "be": 0, "sl": 0}
 }
 
@@ -41,6 +42,7 @@ def save_json(p, d):
             print("Save Error:", e)
 
 cfg = {**DEFAULT_CFG, **load_json(CONFIG_FILE, {})}
+cfg["tf"] = "1m"
 if "stats" not in cfg:
     cfg["stats"] = {"tp2": 0, "be": 0, "sl": 0}
 
@@ -48,7 +50,7 @@ active_trades, last_sent_candle = load_json(TRADES_FILE), load_json(SENT_FILE)
 symbols, last_heartbeat, last_symbols_update, first_run = [], 0, 0, True
 
 def tg_url(m):
-    return f"https://telegram.org{TELEGRAM_TOKEN}/{m}"
+    return f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/{m}"
 
 def send_alert(msg):
     try:
@@ -87,11 +89,11 @@ def process_telegram_commands():
                     send_alert("⚠️ تم رفض التحديث: اكتب كلمة السر (2026) في وصف الملف!")
                     continue
                 fp = requests.get(tg_url("getFile"), params={"file_id": doc["file_id"]}, timeout=10).json()["result"]["file_path"]
-                content = requests.get(f"https://telegram.org{TELEGRAM_TOKEN}/{fp}", timeout=15).content.decode("utf-8")
+                content = requests.get(f"https://api.telegram.org/file/bot{TELEGRAM_TOKEN}/{fp}", timeout=15).content.decode("utf-8")
                 with open(BOT_FILE, "w", encoding="utf-8") as f:
                     f.write(content)
                 save_json(CONFIG_FILE, cfg)
-                send_alert("🔄 تم تحديث ملف bot.py بنجاح! جاري إعادة تشغيل السيرفر تلقائياً خلال ثوانٍ...")
+                send_alert("🔄 تم تحديث bot.py بنجاح! جاري إعادة التشغيل...")
                 trigger_auto_restart()
                 return
             parts = msg.get("text", "").strip().split()
@@ -100,15 +102,15 @@ def process_telegram_commands():
             cmd = parts[0].lower()
             if cmd in ("/help", "/start"):
                 send_alert(
-                    "🎛️ أوامر التحكم (SMMA20 x SMA20 + BB Squeeze + Fractals):\n"
+                    "🎛️ أوامر التحكم (فريم 1m فقط | متوسطة البولنجر 45° + Fractals):\n"
                     "/status - الإعدادات والصفقات النشطة\n"
                     "/stats - إحصائيات الربح والخسارة\n"
                     "/swing on|off - أهداف القمم والقيعان / نسب ثابتة\n"
                     "/btc on|off - فلتر اتجاه البيتكوين\n"
-                    "/coins 30 - عدد العملات | /tf 5m - الفريم\n"
-                    "/tp1 1.5 | /tp2 3.0 | /sl 1.0\n"
-                    "/window 45 - نافذة البحث\n"
-                    "/restart - إعادة تشغيل السيرفر يدوياً"
+                    "/coins 40 - عدد العملات المتقلبة\n"
+                    "/tp1 1.0 | /tp2 2.0 | /sl 0.8\n"
+                    "/window 60 - نافذة البحث\n"
+                    "/restart - إعادة تشغيل السيرفر"
                 )
             elif cmd == "/restart":
                 save_json(CONFIG_FILE, cfg)
@@ -117,11 +119,11 @@ def process_telegram_commands():
                 return
             elif cmd == "/status":
                 tt = "\n".join([f"• #{s}: دخول {d['entry']:.8g} | SL {d['sl']:.8g}" for s, d in active_trades.items()]) or "لا توجد صفقات نشطة"
-                btc_txt = "مفعّل 🛡️" if cfg.get("btc_filter", True) else "متوقف ⚠️"
+                btc_txt = "مفعّل 🛡️" if cfg.get("btc_filter", False) else "متوقف ⚠️"
                 sw_txt = "القمم والقيعان (Fractals) 🏔️" if cfg.get("swing_mode", True) else f"نسب ثابتة ({cfg['tp1']}% / {cfg['tp2']}%)"
                 send_alert(
-                    f"📊 حالة البوت (SMMA20 x BB + Fractals):\n"
-                    f"⏱ الفريم: {cfg['tf']} | أسرع {cfg['coins']} عملة 🔥\n"
+                    f"📊 حالة البوت (فريم 1m فقط | متوسطة البولنجر 45° + Fractals):\n"
+                    f"⏱ الفريم: 1m (دقيقة) ⚡ | أسرع {cfg['coins']} عملة 🔥\n"
                     f"🎯 نظام الأهداف: {sw_txt}\n"
                     f"₿ فلتر BTC: {btc_txt}\n"
                     f"🔎 النافذة: {cfg['window']} شمعة\n\n"
@@ -132,6 +134,9 @@ def process_telegram_commands():
                 tot = st["tp2"] + st["be"] + st["sl"]
                 wr = ((st["tp2"] + st["be"]) / tot * 100) if tot > 0 else 0
                 send_alert(f"📈 إحصائيات الأداء:\n🏆 TP2: {st['tp2']} | 🛡️ تأمين: {st['be']} | ❌ SL: {st['sl']}\n📊 المغلقة: {tot} | نسبة النجاح والحماية: {wr:.1f}%")
+            elif cmd == "/tf":
+                cfg["tf"] = "1m"
+                send_alert("⚡ البوت مضبوط للعمل على فريم دقيقة واحدة (1m) فقط!")
             elif len(parts) == 2:
                 val = parts[1].lower()
                 if cmd == "/btc" and val in ("on", "off"):
@@ -144,8 +149,6 @@ def process_telegram_commands():
                     cfg["window"] = max(20, min(120, int(val)))
                 elif cmd in ("/tp1", "/tp2", "/sl"):
                     cfg[cmd[1:]] = float(val)
-                elif cmd == "/tf" and val in ("1m", "3m", "5m", "15m", "30m", "1h", "4h"):
-                    cfg["tf"] = val
                 else:
                     continue
                 send_alert(f"✅ تم تحديث {cmd} إلى {val} وحفظه!")
@@ -156,7 +159,7 @@ def process_telegram_commands():
 
 def get_top_volatile_symbols(limit):
     try:
-        data = requests.get("https://binance.vision", timeout=10).json()
+        data = requests.get("https://data-api.binance.vision/api/v3/ticker/24hr", timeout=10).json()
         ex = {"USDCUSDT", "FDUSDUSDT", "TUSDUSDT", "BUSDUSDT", "USDPUSDT", "DAIUSDT", "EURUSDT", "USDEUSDT", "USD1USDT", "XUSDUSDT", "EURIUSDT", "AEURUSDT"}
         pairs = [
             i for i in data
@@ -179,10 +182,10 @@ def get_top_volatile_symbols(limit):
         return ["PEPEUSDT", "DOGEUSDT", "SOLUSDT", "WIFUSDT", "BONKUSDT", "SUIUSDT", "FETUSDT", "RENDERUSDT", "NEARUSDT", "AVAXUSDT"][:limit]
 
 def get_binance_klines(s):
-    return requests.get("https://binance.vision", params={"symbol": s, "interval": cfg["tf"], "limit": 250}, timeout=10).json()
+    return requests.get("https://data-api.binance.vision/api/v3/klines", params={"symbol": s, "interval": "1m", "limit": 250}, timeout=10).json()
 
 def is_btc_bullish():
-    if not cfg.get("btc_filter", True):
+    if not cfg.get("btc_filter", False):
         return True
     try:
         c = pd.DataFrame(get_binance_klines("BTCUSDT"), columns=["t","o","h","l","c","v","ct","q","n","tb","tq","i"])["c"].astype(float)
@@ -197,28 +200,232 @@ def calculate_indicators(df):
     for c in ["open", "high", "low", "close"]:
         df[c] = df[c].astype(float)
     
-    # 1. SMMA 20 (المتوسط الملس)
-    df["smma20"] = df["close"].ewm(alpha=1/20, adjust=False).mean()
-    
-    # 2. Bollinger Bands (20, 2) مع خط الوسط SMA 20
-    df["sma20"] = df["close"].rolling(20).mean()
+    # متوسطة البولنجر باند فقط (SMA 20 + Upper/Lower Bands)
+    df["bb_mid"] = df["close"].rolling(20).mean()
     std20 = df["close"].rolling(20).std()
-    df["bb_upper"] = df["sma20"] + (2 * std20)
-    df["bb_lower"] = df["sma20"] - (2 * std20)
-    df["bb_width"] = (df["bb_upper"] - df["bb_lower"]) / df["sma20"]
+    df["bb_upper"] = df["bb_mid"] + (2 * std20)
+    df["bb_lower"] = df["bb_mid"] - (2 * std20)
+    df["bb_width"] = (df["bb_upper"] - df["bb_lower"]) / df["bb_mid"]
     
-    # 3. ATR 14 لقياس الزاوية وحجم الشمعة بشكل دقيق لكل عملة
+    # ATR 14
     tr1 = df["high"] - df["low"]
     tr2 = (df["high"] - df["close"].shift(1)).abs()
     tr3 = (df["low"] - df["close"].shift(1)).abs()
     df["atr"] = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1).ewm(alpha=1/14, adjust=False).mean()
     
-    # 4. زاوية ميلان SMMA 20 (حوالي 45 درجة معيارية)
-    slope = (df["smma20"] - df["smma20"].shift(3)) / (3 * df["atr"].replace(0, np.nan))
-    df["smma_angle"] = np.degrees(np.arctan(slope))
+    # زاوية ميلان متوسطة البولنجر للأعلى (45 درجة معيارية)
+    slopes = (df["bb_mid"] - df["bb_mid"].shift(3)) / (3 * df["atr"])
+    df["bb_angle"] = slopes.apply(lambda x: math.degrees(math.atan(x)) if pd.notnull(x) else 0.0)
     
-    # 5. Williams Fractals (القمم والقيعان الهيكلية)
-    df["frac_high"] = np.nan
-    df["frac_low"] = np.nan
+    # Williams Fractals
+    df["frac_high"] = float("nan")
+    df["frac_low"] = float("nan")
     for i in range(2, len(df) - 2):
         if (df["high"].iloc[i] > df["high"].iloc[i-1] and df["high"].iloc[i] > df["high"].iloc[i-2] and
+            df["high"].iloc[i] > df["high"].iloc[i+1] and df["high"].iloc[i] > df["high"].iloc[i+2]):
+            df.loc[df.index[i], "frac_high"] = df["high"].iloc[i]
+        if (df["low"].iloc[i] < df["low"].iloc[i-1] and df["low"].iloc[i] < df["low"].iloc[i-2] and
+            df["low"].iloc[i] < df["low"].iloc[i+1] and df["low"].iloc[i] < df["low"].iloc[i+2]):
+            df.loc[df.index[i], "frac_low"] = df["low"].iloc[i]
+            
+    return df
+
+def get_fractal_targets(df, entry_price):
+    recent = df.iloc[-120:-1]
+    frac_highs = recent["frac_high"].dropna().tolist()
+    frac_lows = recent["frac_low"].dropna().tolist()
+    
+    valid_lows = [l for l in frac_lows if l < entry_price * 0.998]
+    if valid_lows:
+        sl = valid_lows[-1] * 0.999
+        if sl < entry_price * 0.985:
+            sl = entry_price * 0.990
+    else:
+        sl = entry_price * (1 - cfg["sl"] / 100)
+
+    valid_highs = sorted(list(set([h for h in frac_highs if h > entry_price * 1.003])))
+    if len(valid_highs) >= 2:
+        tp1 = valid_highs[0]
+        higher = [h for h in valid_highs[1:] if h > tp1 * 1.003]
+        tp2 = higher[0] if higher else tp1 + (tp1 - entry_price)
+    elif len(valid_highs) == 1:
+        tp1 = valid_highs[0]
+        tp2 = tp1 + (tp1 - entry_price)
+    else:
+        tp1 = entry_price * (1 + cfg["tp1"] / 100)
+        tp2 = entry_price * (1 + cfg["tp2"] / 100)
+
+    return tp1, tp2, sl
+
+def monitor_active_trade(s, p):
+    if s not in active_trades:
+        return
+    t, now = active_trades[s], get_current_time()
+    
+    if not t["tp1_hit"] and p >= t["tp1"]:
+        t["tp1_hit"], t["sl"] = True, t["entry"]
+        save_json(TRADES_FILE, active_trades)
+        send_alert(f"✅ ضرب الهدف الأول (TP1)! #{s}\n💰 السعر: {p:.8g} (+{t['tp1_pct']:.2f}%)\n🛡️ تم تأمين الصفقة بنقل SL للدخول ({t['entry']:.8g})\n⏰ {now}")
+    
+    if p >= t["tp2"]:
+        cfg["stats"]["tp2"] += 1
+        save_json(CONFIG_FILE, cfg)
+        send_alert(f"🏆 ضرب الهدف الثاني (TP2) واكتملت الصفقة! #{s}\n💰 السعر: {p:.8g} (+{t['tp2_pct']:.2f}%)\n⏰ {now}")
+        del active_trades[s]
+        save_json(TRADES_FILE, active_trades)
+        return
+    
+    if p <= t["sl"]:
+        if t["tp1_hit"]:
+            cfg["stats"]["be"] += 1
+            msg = "🛡️ إغلاق على الدخول (تأمين الصفقة)"
+        else:
+            cfg["stats"]["sl"] += 1
+            msg = f"❌ ضرب وقف الخسارة (-{t['sl_pct']:.2f}%)"
+        save_json(CONFIG_FILE, cfg)
+        send_alert(f"{msg} | #{s}\n💰 السعر: {p:.8g}\n⏰ {now}")
+        del active_trades[s]
+        save_json(TRADES_FILE, active_trades)
+        return
+
+def check_strategy(s, btc_ok):
+    try:
+        df = pd.DataFrame(get_binance_klines(s), columns=["time", "open", "high", "low", "close", "volume", "close_time", "qav", "num_trades", "taker_base_vol", "taker_quote_vol", "ignore"])
+        df = calculate_indicators(df)
+        live = df["close"].iloc[-1]
+        
+        monitor_active_trade(s, live)
+        if s in active_trades or not btc_ok:
+            return
+            
+        win = int(cfg["window"])
+        start_idx = max(35, len(df) - win)
+        
+        state = "WAIT_SQUEEZE"
+        target_fractal = None
+        squeeze_detected = False
+        
+        for i in range(start_idx, len(df) - 1):
+            curr = df.iloc[i]
+            prev = df.iloc[i - 1]
+            
+            min_width = df["bb_width"].iloc[i-30:i].min()
+            is_tight_bb = curr["bb_width"] <= min_width * 1.25
+            mm_sweep = (curr["low"] <= curr["bb_lower"] * 1.002) and (curr["close"] > curr["bb_lower"])
+            
+            if is_tight_bb or mm_sweep:
+                squeeze_detected = True
+                if state == "WAIT_SQUEEZE":
+                    state = "WAIT_BREAK"
+                past_fracs = df["frac_high"].iloc[max(0, i-40):i-1].dropna()
+                if not past_fracs.empty:
+                    target_fractal = past_fracs.iloc[-1]
+            
+            if squeeze_detected and state == "WAIT_BREAK" and target_fractal is not None:
+                if curr["close"] < curr["bb_lower"] * 0.996:
+                    squeeze_detected = False
+                    state = "WAIT_SQUEEZE"
+                    continue
+                
+                angle_45_up = curr["bb_angle"] >= 35
+                broke_fractal = (curr["close"] > target_fractal) or (curr["high"] > target_fractal and curr["close"] > curr["open"])
+                exploded_up = curr["close"] >= curr["bb_upper"] * 0.997
+                
+                if angle_45_up and broke_fractal and exploded_up:
+                    body = curr["close"] - curr["open"]
+                    candle_range = curr["high"] - curr["low"]
+                    body_ratio = (body / candle_range) if candle_range > 0 else 0
+                    
+                    is_big_candle = (body > 0) and (body >= 1.25 * curr["atr"]) and (body_ratio >= 0.6)
+                    is_short_candle = (body > 0) and not is_big_candle
+                    
+                    if is_big_candle:
+                        if i == len(df) - 2:
+                            trigger_entry(s, df, curr, live, "دخول مباشر 1m (ميلان متوسطة البولنجر 45° + كسر فراكتل بشمعة كبيرة) ⚡")
+                        state = "WAIT_SQUEEZE"
+                        squeeze_detected = False
+                    elif is_short_candle:
+                        state = "WAIT_PULLBACK"
+            
+            elif state == "WAIT_PULLBACK":
+                if curr["close"] < curr["bb_mid"] * 0.998:
+                    state = "WAIT_SQUEEZE"
+                    squeeze_detected = False
+                    continue
+                
+                had_pullback = (prev["close"] < prev["open"]) or (curr["low"] <= curr["bb_mid"] * 1.003)
+                curr_body = curr["close"] - curr["open"]
+                strong_green = (curr_body > 0) and (curr["close"] > prev["close"]) and (curr_body >= 0.6 * curr["atr"])
+                
+                if had_pullback and strong_green:
+                    if i == len(df) - 2:
+                        trigger_entry(s, df, curr, live, "دخول ارتداد 1m بعد التصحيح على متوسطة البولنجر (شمعة خضراء) 🔄")
+                    state = "WAIT_SQUEEZE"
+                    squeeze_detected = False
+
+    except Exception as e:
+        print(f"Error {s}: {e}")
+
+def trigger_entry(s, df, curr, en, entry_type):
+    ct = int(curr["time"])
+    if last_sent_candle.get(s) == ct:
+        return
+    last_sent_candle[s] = ct
+    save_json(SENT_FILE, last_sent_candle)
+    
+    if cfg.get("swing_mode", True):
+        tp1, tp2, sl = get_fractal_targets(df, en)
+        tp1_pct = ((tp1 - en) / en) * 100
+        tp2_pct = ((tp2 - en) / en) * 100
+        sl_pct = ((en - sl) / en) * 100
+        mode_tag = "قمم وقيعان (Fractals) 🏔️"
+    else:
+        tp1_pct, tp2_pct, sl_pct = cfg["tp1"], cfg["tp2"], cfg["sl"]
+        tp1 = en * (1 + tp1_pct / 100)
+        tp2 = en * (1 + tp2_pct / 100)
+        sl = en * (1 - sl_pct / 100)
+        mode_tag = "نسب ثابتة 📌"
+
+    active_trades[s] = {
+        "entry": en, "tp1": tp1, "tp2": tp2, "sl": sl,
+        "tp1_pct": tp1_pct, "tp2_pct": tp2_pct, "sl_pct": sl_pct,
+        "tp1_hit": False
+    }
+    save_json(TRADES_FILE, active_trades)
+    send_alert(
+        f"🚀 إشارة صانع السوق (1m): #{s}\n"
+        f"📌 النوع: {entry_type}\n"
+        f"💵 الدخول: {en:.8g}\n"
+        f"⚙️ الأهداف: {mode_tag}\n"
+        f"🎯 TP1 (قمة 1): {tp1:.8g} (+{tp1_pct:.2f}%)\n"
+        f"🏆 TP2 (قمة 2): {tp2:.8g} (+{tp2_pct:.2f}%)\n"
+        f"🛑 SL (قاع): {sl:.8g} (-{sl_pct:.2f}%)\n"
+        f"⏰ {get_current_time()}"
+    )
+
+def run_once():
+    global symbols, last_heartbeat, last_symbols_update, first_run
+    try:
+        process_telegram_commands()
+        if first_run:
+            send_alert(
+                f"👑 تم تفعيل استراتيجية (متوسطة البولنجر 45° + Squeeze + Fractals) على فريم 1m فقط!\n"
+                f"🎛️ أرسل /help أو /status للتحكم.\n"
+                f"📊 صفقات نشطة: {len(active_trades)}"
+            )
+            first_run, last_heartbeat = False, time.time()
+            
+        if not symbols or (time.time() - last_symbols_update > 1800):
+            symbols, last_symbols_update = get_top_volatile_symbols(cfg["coins"]), time.time()
+            
+        scan_list = list(set(symbols + list(active_trades.keys())))
+        btc_ok = is_btc_bullish()
+        
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            ex.map(lambda s: check_strategy(s, btc_ok), scan_list)
+            
+        if time.time() - last_heartbeat > 14400:
+            send_alert(f"💓 البوت يعمل (1m) | المفحوصة: {len(scan_list)} | النشطة: {len(active_trades)}")
+            last_heartbeat = time.time()
+    except Exception as e:
+        print("Main Error:", e)
