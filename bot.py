@@ -18,9 +18,9 @@ ALGERIA_TZ = timezone(timedelta(hours=1))
 file_lock = threading.Lock()
 
 DEFAULT_CFG = {
-    "tf": "1m", "coins": 40, "tp1": 1.0, "tp2": 2.0, "sl": 0.8,
+    "tf": "1m", "coins": 50, "tp1": 0.8, "tp2": 1.8, "sl": 0.7,
     "window": 60, "btc_filter": False, "swing_mode": True,
-    "last_upd": 0, "stats": {"tp2": 0, "be": 0, "sl": 0}
+    "last_upd": 0, "last_boot_msg": 0, "stats": {"tp2": 0, "be": 0, "sl": 0}
 }
 
 def load_json(p, d=None):
@@ -92,6 +92,7 @@ def process_telegram_commands():
                 content = requests.get(f"https://api.telegram.org/file/bot{TELEGRAM_TOKEN}/{fp}", timeout=15).content.decode("utf-8")
                 with open(BOT_FILE, "w", encoding="utf-8") as f:
                     f.write(content)
+                cfg["last_boot_msg"] = 0
                 save_json(CONFIG_FILE, cfg)
                 send_alert("🔄 تم تحديث bot.py بنجاح! جاري إعادة التشغيل...")
                 trigger_auto_restart()
@@ -102,17 +103,18 @@ def process_telegram_commands():
             cmd = parts[0].lower()
             if cmd in ("/help", "/start"):
                 send_alert(
-                    "🎛️ أوامر التحكم (فريم 1m فقط | متوسطة البولنجر 45° + Fractals):\n"
+                    "🎛️ أوامر التحكم (1m | بولنجر + SMA20 45° + Fractals):\n"
                     "/status - الإعدادات والصفقات النشطة\n"
                     "/stats - إحصائيات الربح والخسارة\n"
                     "/swing on|off - أهداف القمم والقيعان / نسب ثابتة\n"
                     "/btc on|off - فلتر اتجاه البيتكوين\n"
-                    "/coins 40 - عدد العملات المتقلبة\n"
-                    "/tp1 1.0 | /tp2 2.0 | /sl 0.8\n"
+                    "/coins 50 - عدد العملات المتقلبة\n"
+                    "/tp1 0.8 | /tp2 1.8 | /sl 0.7\n"
                     "/window 60 - نافذة البحث\n"
                     "/restart - إعادة تشغيل السيرفر"
                 )
             elif cmd == "/restart":
+                cfg["last_boot_msg"] = 0
                 save_json(CONFIG_FILE, cfg)
                 send_alert("🔄 جاري إعادة تشغيل السيرفر الآن...")
                 trigger_auto_restart()
@@ -122,7 +124,7 @@ def process_telegram_commands():
                 btc_txt = "مفعّل 🛡️" if cfg.get("btc_filter", False) else "متوقف ⚠️"
                 sw_txt = "القمم والقيعان (Fractals) 🏔️" if cfg.get("swing_mode", True) else f"نسب ثابتة ({cfg['tp1']}% / {cfg['tp2']}%)"
                 send_alert(
-                    f"📊 حالة البوت (فريم 1m فقط | متوسطة البولنجر 45° + Fractals):\n"
+                    f"📊 حالة البوت (1m | بولنجر SMA20 45° + Fractals):\n"
                     f"⏱ الفريم: 1m (دقيقة) ⚡ | أسرع {cfg['coins']} عملة 🔥\n"
                     f"🎯 نظام الأهداف: {sw_txt}\n"
                     f"₿ فلتر BTC: {btc_txt}\n"
@@ -200,20 +202,24 @@ def calculate_indicators(df):
     for c in ["open", "high", "low", "close"]:
         df[c] = df[c].astype(float)
     
-    df["bb_mid"] = df["close"].rolling(20).mean()
+    # 1. البولنجر باند ومتوسطه SMA 20
+    df["sma20"] = df["close"].rolling(20).mean()
     std20 = df["close"].rolling(20).std()
-    df["bb_upper"] = df["bb_mid"] + (2 * std20)
-    df["bb_lower"] = df["bb_mid"] - (2 * std20)
-    df["bb_width"] = (df["bb_upper"] - df["bb_lower"]) / df["bb_mid"]
+    df["bb_upper"] = df["sma20"] + (2 * std20)
+    df["bb_lower"] = df["sma20"] - (2 * std20)
+    df["bb_width"] = (df["bb_upper"] - df["bb_lower"]) / df["sma20"]
     
+    # 2. ATR 14 لقياس زاوية ميلان SMA 20 وحجم الشمعة
     tr1 = df["high"] - df["low"]
     tr2 = (df["high"] - df["close"].shift(1)).abs()
     tr3 = (df["low"] - df["close"].shift(1)).abs()
     df["atr"] = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1).ewm(alpha=1/14, adjust=False).mean()
     
-    slopes = (df["bb_mid"] - df["bb_mid"].shift(3)) / (3 * df["atr"])
-    df["bb_angle"] = slopes.apply(lambda x: math.degrees(math.atan(x)) if pd.notnull(x) else 0.0)
+    # 3. زاوية ميلان SMA 20 (متوسط البولنجر) بزاوية 45 درجة للأعلى
+    slopes = (df["sma20"] - df["sma20"].shift(3)) / (3 * df["atr"])
+    df["sma20_angle"] = slopes.apply(lambda x: math.degrees(math.atan(x)) if pd.notnull(x) else 0.0)
     
+    # 4. Williams Fractals (رأس السهم العلوي والسفلي)
     df["frac_high"] = float("nan")
     df["frac_low"] = float("nan")
     for i in range(2, len(df) - 2):
@@ -305,57 +311,61 @@ def check_strategy(s, btc_ok):
             curr = df.iloc[i]
             prev = df.iloc[i - 1]
             
+            # 1. ضيق البولنجر باند (تحضير الحيتان للانفجار)
             min_width = df["bb_width"].iloc[i-30:i].min()
-            is_tight_bb = curr["bb_width"] <= min_width * 1.25
-            mm_sweep = (curr["low"] <= curr["bb_lower"] * 1.002) and (curr["close"] > curr["bb_lower"])
+            is_tight_bb = curr["bb_width"] <= min_width * 1.35
             
-            if is_tight_bb or mm_sweep:
+            if is_tight_bb:
                 squeeze_detected = True
                 if state == "WAIT_SQUEEZE":
                     state = "WAIT_BREAK"
+                # تحديد رأس السهم العلوي (Fractal High)
                 past_fracs = df["frac_high"].iloc[max(0, i-40):i-1].dropna()
                 if not past_fracs.empty:
                     target_fractal = past_fracs.iloc[-1]
             
+            # 2. ميلان متوسط SMA 20 بزاوية 45 درجة + اختراق رأس السهم العلوي (خارج البولنجر)
             if squeeze_detected and state == "WAIT_BREAK" and target_fractal is not None:
-                if curr["close"] < curr["bb_lower"] * 0.996:
+                if curr["close"] < curr["bb_lower"] * 0.995:
                     squeeze_detected = False
                     state = "WAIT_SQUEEZE"
                     continue
                 
-                angle_45_up = curr["bb_angle"] >= 35
-                broke_fractal = (curr["close"] > target_fractal) or (curr["high"] > target_fractal and curr["close"] > curr["open"])
-                exploded_up = curr["close"] >= curr["bb_upper"] * 0.997
+                sma20_angle_45 = (curr["sma20_angle"] >= 25) and (curr["sma20"] > prev["sma20"])
+                broke_fractal = curr["close"] > target_fractal
+                outside_bb = curr["close"] > curr["bb_upper"]
                 
-                if angle_45_up and broke_fractal and exploded_up:
+                if sma20_angle_45 and broke_fractal and outside_bb:
                     body = curr["close"] - curr["open"]
                     candle_range = curr["high"] - curr["low"]
                     body_ratio = (body / candle_range) if candle_range > 0 else 0
                     
-                    is_big_candle = (body > 0) and (body >= 1.25 * curr["atr"]) and (body_ratio >= 0.6)
-                    is_short_candle = (body > 0) and not is_big_candle
+                    # شمعة طويلة: دخول مباشر
+                    is_long_candle = (body > 0) and (body >= 1.2 * curr["atr"]) and (body_ratio >= 0.6)
                     
-                    if is_big_candle:
+                    if is_long_candle:
                         if i == len(df) - 2:
-                            trigger_entry(s, df, curr, live, "دخول مباشر 1m (ميلان متوسطة البولنجر 45° + كسر فراكتل بشمعة كبيرة) ⚡")
+                            trigger_entry(s, df, curr, live, "دخول مباشر (SMA20 45° + اختراق رأس السهم خارج البولنجر بشمعة طويلة) ⚡")
                         state = "WAIT_SQUEEZE"
                         squeeze_detected = False
-                    elif is_short_candle:
+                    else:
+                        # اختراق بشمعة غير طويلة: انتظار التصحيح ثم الارتداد للأعلى
                         state = "WAIT_PULLBACK"
             
+            # 3. التصحيح بعد الاختراق ثم الارتداد للأعلى بـ شمعة خضراء
             elif state == "WAIT_PULLBACK":
-                if curr["close"] < curr["bb_mid"] * 0.998:
+                if curr["close"] < curr["sma20"] * 0.997:
                     state = "WAIT_SQUEEZE"
                     squeeze_detected = False
                     continue
                 
-                had_pullback = (prev["close"] < prev["open"]) or (curr["low"] <= curr["bb_mid"] * 1.003)
+                had_pullback = (prev["close"] < prev["open"]) or (curr["low"] <= curr["sma20"] * 1.004)
                 curr_body = curr["close"] - curr["open"]
-                strong_green = (curr_body > 0) and (curr["close"] > prev["close"]) and (curr_body >= 0.6 * curr["atr"])
+                rebound_green = (curr_body > 0) and (curr["close"] > prev["close"]) and (curr_body >= 0.5 * curr["atr"])
                 
-                if had_pullback and strong_green:
+                if had_pullback and rebound_green:
                     if i == len(df) - 2:
-                        trigger_entry(s, df, curr, live, "دخول ارتداد 1m بعد التصحيح على متوسطة البولنجر (شمعة خضراء) 🔄")
+                        trigger_entry(s, df, curr, live, "دخول ارتداد بعد التصحيح (SMA20 45° + اختراق السهم) 🔄")
                     state = "WAIT_SQUEEZE"
                     squeeze_detected = False
 
@@ -389,7 +399,7 @@ def trigger_entry(s, df, curr, en, entry_type):
     }
     save_json(TRADES_FILE, active_trades)
     send_alert(
-        f"🚀 إشارة صانع السوق (1m): #{s}\n"
+        f"🚀 إشارة الحيتان (1m): #{s}\n"
         f"📌 النوع: {entry_type}\n"
         f"💵 الدخول: {en:.8g}\n"
         f"⚙️ الأهداف: {mode_tag}\n"
@@ -404,12 +414,16 @@ def run_once():
     try:
         process_telegram_commands()
         if first_run:
-            send_alert(
-                f"👑 تم تفعيل استراتيجية (متوسطة البولنجر 45° + Squeeze + Fractals) على فريم 1m فقط!\n"
-                f"🎛️ أرسل /help أو /status للتحكم.\n"
-                f"📊 صفقات نشطة: {len(active_trades)}"
-            )
-            first_run, last_heartbeat = False, time.time()
+            now_ts = time.time()
+            if now_ts - cfg.get("last_boot_msg", 0) > 21600:
+                send_alert(
+                    f"👑 تم تفعيل استراتيجية (ضيق البولنجر + ميلان SMA20 45° + اختراق رأس السهم) على فريم 1m!\n"
+                    f"🎛️ أرسل /help أو /status للتحكم.\n"
+                    f"📊 صفقات نشطة: {len(active_trades)}"
+                )
+                cfg["last_boot_msg"] = now_ts
+                save_json(CONFIG_FILE, cfg)
+            first_run, last_heartbeat = False, now_ts
             
         if not symbols or (time.time() - last_symbols_update > 1800):
             symbols, last_symbols_update = get_top_volatile_symbols(cfg["coins"]), time.time()
